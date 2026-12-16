@@ -43,7 +43,7 @@ function label(tab, lead) {
 export default class Tabs extends View {
   init() {
     if (props()?.jiraFor != null) { // the Jira-link prompt is a bare overlay instance
-      this.jiraInput = InputState.new({ placeholder: "https://…/browse/ABC-123", value: props().value ?? "" });
+      this.jiraInput = InputState.new({ placeholder: "ABC-123 or https://…/browse/ABC-123", value: props().value ?? "" });
       this.jiraInput.on("submit", (_e, cx) => this.saveJira(cx));
       return;
     }
@@ -115,11 +115,6 @@ export default class Tabs extends View {
     // explorer wants backslashes; a pane's cwd can come through with forward slashes.
     if (cwd) exec("explorer", [cwd.replace(/\//g, "\\")]).catch(() => {});
   }
-  // The Task the given space belongs to (tasks live in the tim-spaces mod's shared state).
-  taskOf(spaceId) {
-    const list = shared("tim-spaces.tasks");
-    return Array.isArray(list) ? list.find((x) => (x.spaces ?? []).includes(spaceId)) : null;
-  }
   openGithub(space, cx) {
     const cwd = this.spaceCwd(space);
     if (!cwd) return;
@@ -131,22 +126,22 @@ export default class Tabs extends View {
       } catch {}
     });
   }
-  openJiraPrompt(taskId, value, open) {
-    openOverlay({ mod: "tim-tabs", kind: "popup", width: 340, height: 150, props: { jiraFor: taskId, value, open } });
+  // A space's Jira link lives in tim-spaces' shared state, which works out the card's status.
+  openJiraPrompt(spaceId, value, open) {
+    openOverlay({ mod: "tim-tabs", kind: "popup", width: 340, height: 168, props: { jiraFor: spaceId, value, open } });
   }
   saveJira(cx) {
-    const taskId = props().jiraFor;
+    const spaceId = props().jiraFor;
     const text = (this.jiraInput.content()?.text ?? "").trim();
-    const raw = shared("tim-spaces.tasks");
-    const list = (Array.isArray(raw) ? raw : []).map((x) => ({ ...x, spaces: [...(x.spaces ?? [])] }));
-    const task = list.find((x) => x.id === taskId);
-    if (task) { task.jira = text || null; setShared("tim-spaces.tasks", list); }
+    const links = { ...(shared("tim-spaces.jira") ?? {}) };
+    if (text) links[spaceId] = text; else delete links[spaceId];
+    setShared("tim-spaces.jira", links);
     if (props().open && /^https?:\/\//i.test(text)) cx.open_url(text);
     closeOverlay(props().overlay);
   }
   jiraPrompt(t) {
     return v_flex().w_full().p(12).gap(8).bg(t.popover).text_size(12.8)
-      .child(div().text_size(11).text_color(t.dim).child("Jira card URL for this task"))
+      .child(div().text_size(11).text_color(t.dim).child("Jira card for this space (URL or key). Empty: use a key in the space name or branch."))
       .child(h_flex().w_full().min_w(0).child(Input.new(this.jiraInput)))
       .child(h_flex().gap(6).justify_end()
         .child(div().id("jira-cancel").px(10).h(28).rounded(6).flex().items_center().text_color(t.muted).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -210,21 +205,25 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
-    const task = space ? this.taskOf(space.id) : null;
-    const actionBtn = (id, icon, text, enabled, tip, onClick, onRight) => h_flex().id(id).h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12)
+    const actionBtn = (id, icon, text, enabled, tip, onClick, onRight, dot) => h_flex().id(id).h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12)
       .bg(t.chrome).text_color(enabled ? t.muted : t.dim).tooltip(tip)
       .when(enabled, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop).on_click(onClick)
         .when(Boolean(onRight), (e2) => e2.on_mouse_down("right", onRight)))
-      .child(svg(icon).size(14)).child(text);
-    const folderBtn = actionBtn("open-folder", "mods/workspace-chrome/folder.svg", "Folder", !space.machine,
-      space.machine ? "This folder is on another machine" : "Open this folder in File Explorer",
+      .child(svg(icon).size(14))
+      .when(Boolean(dot), (el) => el.child(div().size(7).flex_none().rounded(4).bg(dot)))
+      .child(text);
+    const folderBtn = actionBtn("open-folder", "mods/workspace-chrome/folder.svg", "Folder", !space?.machine,
+      space?.machine ? "This folder is on another machine" : "Open this folder in File Explorer",
       () => this.openFolder(space));
     const ghBtn = actionBtn("open-github", "mods/workspace-chrome/git-branch.svg", "GitHub", true,
       "Open the repository on GitHub", (_e, cx) => this.openGithub(space, cx));
-    const jiraBtn = actionBtn("open-jira", "mods/workspace-chrome/file-text.svg", "Jira", Boolean(task),
-      task ? (task.jira ? `Open ${task.jira}` : "Set a Jira card (right-click to edit)") : "Add this space to a task to link its Jira card",
-      (_e, cx) => { if (task?.jira) cx.open_url(task.jira); else if (task) this.openJiraPrompt(task.id, "", true); },
-      (_e, cx) => { cx.stop_propagation(); if (task) this.openJiraPrompt(task.id, task.jira ?? "", false); });
+    const jira = space ? shared("tim-spaces.jiraView")?.spaces?.[space.id] : null;
+    const jiraText = jira?.key ? (jira.status ? `${jira.key} · ${jira.status}` : jira.key) : "Jira";
+    const jiraBtn = actionBtn("open-jira", "mods/workspace-chrome/file-text.svg", jiraText, true,
+      jira?.url ? `Open ${jira.key ?? jira.url}${jira.summary ? `: ${jira.summary}` : ""} (right-click to change)` : "Set this space's Jira card",
+      (_e, cx) => { if (jira?.url) cx.open_url(jira.url); else this.openJiraPrompt(space.id, jira?.link ?? "", true); },
+      (_e, cx) => { cx.stop_propagation(); this.openJiraPrompt(space.id, jira?.link ?? "", false); },
+      jira?.color ?? null);
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => this.wheel(e))

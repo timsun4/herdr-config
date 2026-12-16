@@ -64,7 +64,8 @@ this repo to commit. (Editing the repo copy does nothing until `install.ps1` cop
   `cx.stop_propagation()`.
 - **shared state** (`shared(key)` / `setShared(key, val)`) persists in `shared.json` and is shared
   across mod instances by key. This recipe uses it for Tasks (`tim-spaces.tasks`), rename state,
-  and per-task Jira links.
+  per-space Jira links (`tim-spaces.jira`), and Jira statuses (`tim-spaces.jiraIssues`; `tim-spaces.jiraView`
+  is what tim-spaces publishes for tim-tabs' Jira button).
 - **Overlays**: `openOverlay({ mod, kind:"popup", width, height, props })` opens a mod instance;
   `props().overlay` is the id for `closeOverlay`. Menus/popups here are self-overlays (a mod opens
   itself with different `props`, and `render` branches on them).

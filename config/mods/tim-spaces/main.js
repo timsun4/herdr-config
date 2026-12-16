@@ -5,7 +5,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand } from "herdr";
 
 // Drops the status glyph/spinner an agent puts before its title ("✦  Working").
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -56,6 +56,25 @@ async function both(a, b) {
 // that draws space avatars): one strong color per hue, light and dark alike.
 const MARK = { ansi6: "#22a99a", ansi3: "#e3814f", ansi4: "#5b8def", ansi5: "#8b7cf6", ansi2: "#3fae6a", ansi1: "#d9649a" };
 
+// The team's Jira statuses -> the sidebar pill's text and color. Others show their own name in grey.
+const GREY = "#8a8f98";
+const JIRA = {
+  "to do": ["To Do", GREY], blocked: ["Blocked", "#e5484d"], "in progress": ["In Prog", "#5b8def"],
+  "ready for qa": ["QA", "#8b7cf6"], "ready for po": ["PO", "#e3814f"], "ready for prod": ["Prod", "#22a99a"],
+  deployed: ["Deployed", "#3fae6a"],
+};
+const jiraLook =(status) => JIRA[(status ?? "").toLowerCase()] ?? [status, GREY];
+// An issue key (STRNT-1676) in a link, a space name or a branch (feat/strnt-1676-fix).
+const keyIn = (s) => (s ?? "").toUpperCase().match(/(?:^|[^A-Z0-9])([A-Z][A-Z0-9]+-\d+)/)?.[1] ?? null;
+const JIRA_EVERY = 180000;
+// One bulk search through the Atlassian Claude plugin, which keeps the token in Credential Manager.
+// Keys are matched by keyIn's pattern, so they are safe inside the JQL string.
+const jiraCommand = (keys) => `[Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:PYTHONIOENCODING = 'utf-8'
+$f = Get-ChildItem "$HOME/.claude/plugins/cache/*/atlassian/*/lib/atlassian.py" -EA SilentlyContinue | Sort-Object { try { [version]$_.Directory.Parent.Name } catch { [version]'0.0' } } | Select-Object -Last 1
+if (-not $f) { exit 9 }
+python $f.FullName jira search "key in (${keys.join(", ")})" --limit 200 --json
+exit $LASTEXITCODE`;
+
 // A space speaks up only when something in it needs you.
 export function glyph(status) {
   return status === "blocked" || status === "done" ? "●" : "·";
@@ -77,6 +96,16 @@ export default class Spaces extends View {
       this.handle = cx.focus_handle();
       this.editInput.focus();
       cx.timer.after(600, () => this.editInput.focus());
+      return;
+    }
+    if (props()?.newSpace != null) { // the New space dialog (name + optional Jira) is a bare overlay instance
+      this.nameInput = InputState.new({ value: "" });
+      this.jiraInput = InputState.new({ value: "" });
+      this.nameInput.on("submit", () => this.jiraInput.focus());
+      this.jiraInput.on("submit", () => this.commitNewSpace());
+      this.handle = cx.focus_handle();
+      this.nameInput.focus();
+      cx.timer.after(600, () => this.nameInput.focus());
       return;
     }
     if (props()?.assign != null || props()?.taskMenu != null || props()?.agentMenu != null || props()?.closeAll != null || props()?.ungroupedMenu != null || props()?.spaceMenu != null) return; // bare overlay instances
@@ -110,8 +139,15 @@ export default class Spaces extends View {
     try { this.foldedSpaces = new Set(JSON.parse(localStorage.getItem("tim-spaces.foldedSpaces") ?? "[]")); } catch { this.foldedSpaces = new Set(); }
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
+    this.jiraIssues = shared("tim-spaces.jiraIssues") ?? {}; // KEY -> { status, summary, assignee, updated, url, was }
+    this.jiraWanted = new Set(); // keys the spaces point at now (set in render)
+    this.jiraAsked = new Set();  // keys already searched for
+    this.moveTaskJiraLinks();
+    cx.timer.every(JIRA_EVERY, (cx) => { if (window().active) this.fetchJira(cx); });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
+    // keys.json binds ctrl-shift-n to tim-spaces.newSpace on this layout.
+    cx.spawn(async () => { for (;;) { const c = await nextCommand(); if (String(c?.name ?? c).endsWith("newSpace")) this.openNewSpace(); } });
   }
 
   checkNew(cx) {
@@ -121,6 +157,103 @@ export default class Spaces extends View {
     const due = this.due(now, sp, panes());
     if (due.size) this.refreshGit(due, cx);
     if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+    if ([...this.jiraWanted].some((k) => !this.jiraAsked.has(k))) this.fetchJira(cx);
+  }
+
+  // ---- Jira: a status pill per space, from its own link, else a key in its name, else in its branch ----
+  // Links used to belong to tasks: hand each one to the task's spaces that have none.
+  moveTaskJiraLinks() {
+    const list = this.tasks();
+    if (!list.some((x) => x.jira)) return;
+    const links = { ...(shared("tim-spaces.jira") ?? {}) };
+    for (const task of list) if (task.jira) { for (const sid of task.spaces) links[sid] ??= task.jira; delete task.jira; }
+    setShared("tim-spaces.jira", links);
+    this.saveTasks(list);
+  }
+
+  // Every wanted key in one request; a key Jira doesn't know is simply left out of the answer.
+  fetchJira(cx) {
+    const keys = [...this.jiraWanted];
+    if (this.jiraBusy || !keys.length) return;
+    this.jiraBusy = true;
+    keys.forEach((k) => this.jiraAsked.add(k));
+    cx.spawn(async (cx) => {
+      try {
+        const r = await exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command", jiraCommand(keys)], { timeout: 60000 });
+        if (r.code !== 0) throw new Error(r.code === 9 ? "the Atlassian Claude plugin isn't installed"
+          : r.code === 3 ? "no Jira token saved (ask Claude to set up the atlassian skill)"
+          : r.stderr.trim().split("\n").pop() || `exit ${r.code}`);
+        const issues = {};
+        for (const i of JSON.parse(r.stdout).issues ?? []) {
+          const old = this.jiraIssues[i.key];
+          // `was`: the status it had when you last looked, kept until you open its space.
+          const was = old && old.status !== i.status ? (old.was ?? old.status) : (old?.was ?? null);
+          issues[i.key] = { status: i.status, summary: i.summary, assignee: i.assignee ?? null, updated: i.updated, url: i.url, was: was === i.status ? null : was };
+        }
+        this.jiraIssues = issues;
+        this.jiraError = null;
+        setShared("tim-spaces.jiraIssues", issues);
+      } catch (e) {
+        this.jiraError = String(e.message ?? e); // keep showing the last statuses, marked stale
+      }
+      this.jiraBusy = false;
+      cx.notify();
+    });
+  }
+
+  // Each space's card, also published for the top bar (tim-tabs), which has no git branches to look at.
+  jiraView(sp, ps) {
+    const links = shared("tim-spaces.jira") ?? {};
+    const site = Object.values(this.jiraIssues).find((i) => i.url)?.url.replace(/\/browse\/.*$/, "");
+    const wanted = new Set(), view = {};
+    for (const s of sp) {
+      const link = links[s.id] ?? null;
+      const keys = [...new Set([keyIn(link), keyIn(s.name), keyIn(this.git[where(s, ps)]?.branch)].filter(Boolean))];
+      keys.forEach((k) => wanted.add(k));
+      const key = keys.find((k) => this.jiraIssues[k]) ?? keys[0] ?? null;
+      if (!key && !link) continue;
+      const i = key ? this.jiraIssues[key] ?? null : null;
+      const url = /^https?:\/\//i.test(link ?? "") ? link : i?.url ?? (site && key ? `${site}/browse/${key}` : null);
+      view[s.id] = { key, link, url, ...(i ?? {}), color: i ? jiraLook(i.status)[1] : null };
+    }
+    this.taskJira = {};
+    for (const task of this.tasks()) {
+      // A Jira link set on one of its spaces first, then a key in the task's label or name.
+      const own = task.spaces.map((id) => keyIn(links[id])).find(Boolean) ?? keyIn(task.tag) ?? keyIn(task.name);
+      if (own) wanted.add(own);
+      const v = own ? { key: own, ...(this.jiraIssues[own] ?? {}), url: this.jiraIssues[own]?.url ?? (site ? `${site}/browse/${own}` : null) }
+        : task.spaces.map((id) => view[id]).find((x) => x?.status) ?? null;
+      if (v) this.taskJira[task.id] = { ...v, color: v.status ? jiraLook(v.status)[1] : null };
+    }
+    this.jiraWanted = wanted;
+    // Opening a space acknowledges its card's move.
+    const active = view[sp.find((s) => s.active)?.id];
+    if (active?.was && this.jiraIssues[active.key]) {
+      this.jiraIssues = { ...this.jiraIssues, [active.key]: { ...this.jiraIssues[active.key], was: null } };
+      setShared("tim-spaces.jiraIssues", this.jiraIssues);
+      active.was = null;
+    }
+    const out = { error: this.jiraError ?? null, spaces: view };
+    const text = JSON.stringify(out);
+    if (text !== this.jiraPublished) { this.jiraPublished = text; setShared("tim-spaces.jiraView", out); }
+    return view;
+  }
+
+  jiraPill(id, v, t) {
+    if (!v?.status) return null;
+    const [short, color] = jiraLook(v.status);
+    const tip = [`${v.key} · ${v.status}${v.was ? ` (was ${v.was})` : ""}`, v.summary,
+      `${v.assignee ?? "Unassigned"} · updated ${v.updated}`, this.jiraError ? `Not refreshed: ${this.jiraError}` : null].filter(Boolean).join("\n");
+    return div().id(`jira-${id}`).flex_none().px(6).h(16).rounded(8).flex().items_center()
+      .text_size(10).font_bold().cursor_pointer()
+      // A card that moved since you last opened its space is filled in until you do.
+      .when(Boolean(v.was), (el) => el.bg(color).text_color("#ffffff"))
+      .when(!v.was, (el) => el.bg(color + "26").text_color(color))
+      .when(Boolean(this.jiraError), (el) => el.opacity(0.55))
+      .tooltip(tip)
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .on_click((_e, cx) => { cx.stop_propagation(); if (v.url) cx.open_url(v.url); })
+      .child(short);
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -491,12 +624,12 @@ export default class Spaces extends View {
               .on_click((_e, cx) => { cx.stop_propagation(); this.reconnect(machine, cx); })
               .child(repair?.busy ? "Connecting…" : "Connect"))))
           .when(connected, el => el.child(div().id(`machine-add-${m ?? "local"}`).flex_none().px(4).rounded(4).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click((_e, cx) => { cx.stop_propagation(); run("space.new", { machine: m ?? "" }); }).child("+")))
+            .on_click((_e, cx) => { cx.stop_propagation(); this.openNewSpace({ machine: m ?? "" }); }).child("+")))
           .child(div().size(6).rounded(3).flex_none().bg(connected ? t.ansi2 : t.dim))
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(11).flex_none()));
       const empty = h_flex().id(`machine-new-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).gap(7).items_center().rounded(7)
         .text_size(12).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
-        .on_click(() => run("space.new", { machine: m ?? "" }))
+        .on_click(() => this.openNewSpace({ machine: m ?? "" }))
         .when(collapsed, el => el.w(RAIL_CELL).rounded(6).justify_center().tooltip(`New space on ${m ?? "this computer"}`)
           .child(h_flex().size(18).rounded(5).border_1().border_color(t.dim).items_center().justify_center()
             .child(svg("mods/workspace-chrome/plus.svg").size(10))))
@@ -726,6 +859,39 @@ export default class Spaces extends View {
       .when(Boolean(current), (el) => el.child(item("Remove from task", "x", () => this.assignSpaceToTask(spaceId, null))));
   }
 
+  // New space: Herdr's own name prompt can't take more fields, so this dialog asks for the name and an optional Jira card.
+  openNewSpace({ machine, task } = {}) {
+    openOverlay({ mod: "tim-spaces", kind: "dialog", width: 380, height: 268, props: { newSpace: { machine: machine ?? null, task: task ?? null } } });
+  }
+  commitNewSpace() {
+    const { machine, task } = props().newSpace;
+    const name = (this.nameInput.content()?.text ?? "").trim();
+    const jira = (this.jiraInput.content()?.text ?? "").trim();
+    const before = spaces().map((s) => s.id);
+    closeOverlay(props().overlay);
+    run("space.new", { ...(name ? { name } : {}), ...(machine != null ? { machine } : {}) });
+    if (task || jira) setShared("tim-spaces.newInTask", { task, jira: jira || null, before, at: Date.now() });
+  }
+  newSpacePopup(t) {
+    const label = (text) => div().pt(14).pb(7).text_size(11.5).text_color(t.dim).child(text);
+    const field = (state) => Input.new(state).h(36).px(10).rounded(9).border_1().border_color(t.input).bg(t.background).text_size(12.8).text_color(t.foreground);
+    const button = (id, text, primary, action) => h_flex().id(id).h(32).px(14).items_center().rounded(8)
+      .border_1().border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised)
+      .text_color(primary ? t.solid_foreground : t.foreground).text_size(12.5).font_medium().cursor_pointer()
+      .hover((s) => s.opacity(0.88)).on_click(action).child(text);
+    return v_flex().id("new-space").track_focus(this.handle)
+      .on_key_down((e, cx) => { if (e.key === "escape") { closeOverlay(props().overlay); cx.stop_propagation(); } })
+      .w_full().min_h(0).p(18).bg(t.popover).text_color(t.foreground)
+      .child(h_flex().items_center().child(div().flex_1().text_size(15).font_semibold().child("New space")).child(div().text_size(11).text_color(t.dim).child("Esc")))
+      .child(label("Name"))
+      .child(field(this.nameInput))
+      .child(label("Jira card (optional): key or link"))
+      .child(field(this.jiraInput))
+      .child(h_flex().pt(18).gap(8).justify_end()
+        .child(button("ns-cancel", "Cancel", false, () => closeOverlay(props().overlay)))
+        .child(button("ns-create", "Create", true, () => this.commitNewSpace())));
+  }
+
   taskMenu(id) {
     openOverlay({ mod: "tim-spaces", kind: "popup", width: 180, height: 182, props: { taskMenu: id } });
   }
@@ -760,7 +926,7 @@ export default class Spaces extends View {
     return v_flex().w_full().p(5).bg(t.popover).text_size(12.8)
       .child(item("Rename", "square-pen", () => this.editTask(id, "name")))
       .child(item("Set label", "file-text", () => this.editTask(id, "tag")))
-      .child(item("New space", "plus", () => { const before = spaces().map((s) => s.id); run("space.new"); setShared("tim-spaces.newInTask", { task: id, before, at: Date.now() }); }))
+      .child(item("New space", "plus", () => this.openNewSpace({ task: id })))
       .child(div().mx(7).my(4).h(1).bg(t.border))
       .child(item("Close all", "x", () => { const task = this.tasks().find((x) => x.id === id); if (task) this.confirmCloseAll(`Close all in ${task.name}`, task.spaces, id); }))
       .child(item("Close task", "x", () => this.deleteTask(id)));
@@ -822,6 +988,7 @@ export default class Spaces extends View {
       .on_mouse_down("right", () => this.taskMenu(task.id))
       .child(pill)
       .child(div().flex_1())
+      .when(Boolean(this.taskJira?.[task.id]?.status), (el) => el.child(this.jiraPill(task.id, this.taskJira[task.id], t)))
       .child(h_flex().flex_none().min_w(20).px(6).h(18).rounded(9).bg(t.raised).items_center().justify_center()
         .text_size(10.5).font_medium().text_color(t.dim).tooltip(`${task.spaces.length} space${task.spaces.length === 1 ? "" : "s"}`)
         .child(String(task.spaces.length)))
@@ -916,13 +1083,18 @@ export default class Spaces extends View {
     if (props()?.ungroupedMenu != null) return this.ungroupedMenuPopup(t);
     if (props()?.spaceMenu != null) return this.spaceMenuPopup(t);
     if (props()?.editTask != null) return this.editTaskPopup(t);
+    if (props()?.newSpace != null) return this.newSpacePopup(t);
     const collapsed = narrow();
-    // A task-menu "New space" ran space.new; assign the newly-appeared space to that task.
-    // shortcut: takes the first space absent when the menu ran; gives up after 5s if none appears.
+    // The New space dialog ran space.new; give the newly-appeared space its task and Jira link.
+    // shortcut: takes the first space absent when the dialog ran; gives up after 5s if none appears.
     const newInTask = shared("tim-spaces.newInTask");
     if (newInTask) {
       const created = spaces().find((s) => !newInTask.before.includes(s.id));
-      if (created) { this.assignSpaceToTask(created.id, newInTask.task); setShared("tim-spaces.newInTask", null); }
+      if (created) {
+        if (newInTask.task) this.assignSpaceToTask(created.id, newInTask.task);
+        if (newInTask.jira) setShared("tim-spaces.jira", { ...(shared("tim-spaces.jira") ?? {}), [created.id]: newInTask.jira });
+        setShared("tim-spaces.newInTask", null);
+      }
       else if (Date.now() - newInTask.at > 5000) setShared("tim-spaces.newInTask", null);
     }
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
@@ -943,6 +1115,7 @@ export default class Spaces extends View {
       this.agentsBySpace.get(a.space).push(a);
     }
     this.tabsById = new Map(sp.flatMap((s) => s.tabs ?? []).map((tab) => [tab.id, tab]));
+    this.jira = this.jiraView(sp, panes());
     const list = collapsed ? this.grouped(t, true) : this.taskList(t);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
@@ -959,7 +1132,7 @@ export default class Spaces extends View {
           .when(!collapsed, (el) => el.child(div().id("task-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground)).tooltip("New task")
             .on_click((_e, cx) => this.createTask(cx)).child(svg("mods/workspace-chrome/folder-plus.svg").size(14))))
           .child(div().id("space-new").size(26).flex_none().flex().items_center().justify_center().rounded(6).hover(s => s.bg(t.hover).text_color(t.foreground))
-            .on_click(() => run("space.new")).child(svg("mods/workspace-chrome/plus.svg").size(14)))))
+            .on_click(() => this.openNewSpace()).child(svg("mods/workspace-chrome/plus.svg").size(14)))))
       .child(v_flex().flex_1().min_h(0).px(collapsed ? 0 : 8).pb(14).overflow_y_scrollbar().mode("always").track_scroll(this.scroll)
         // A block above (another mod's) growing, or the window resizing, shrinks this list and can push the active space out.
         .on_size_change((_size, cx) => { if (this.activeAt >= 0) { this.scroll.scroll_to_item(this.activeAt); cx.notify(); } })
