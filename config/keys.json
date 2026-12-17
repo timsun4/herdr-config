@@ -71,9 +71,6 @@
     "ctrl-insert": "terminal.copy",
     "shift-insert": "terminal.paste"
   },
-  "layout:Tim-Herdr": {
-    "ctrl-shift-n": "tim-spaces.newSpace"
-  },
   "layout:herdr-t3": {
     "cmd-shift-b": "t3-tabs.details",
     "cmd-shift-g": "t3-tabs.review",
