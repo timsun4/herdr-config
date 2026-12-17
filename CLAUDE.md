@@ -37,7 +37,7 @@ herdr-app do mod.clone    --name <mod>  --as <my-mod>     # then point the layou
 ```
 
 This recipe's clones: layout **`Tim-Herdr`** (from `main`), mods **`tim-spaces`** (from `spaces`),
-**`tim-tabs`** (from `tabs`). It still references herdr's shipped mods (`workspace-chrome`, `pane`,
+**`tim-tabs`** (from `tabs`), **`tim-chrome`** (from `workspace-chrome`). It still references herdr's shipped mods (`workspace-chrome`, `pane`,
 `files`, `changes`, `workspace-status`), which exist on every device and aren't bundled here.
 
 ## Dev loop
@@ -65,7 +65,8 @@ this repo to commit. (Editing the repo copy does nothing until `install.ps1` cop
 - **shared state** (`shared(key)` / `setShared(key, val)`) persists in `shared.json` and is shared
   across mod instances by key. This recipe uses it for Tasks (`tim-spaces.tasks`), rename state,
   per-space Jira links (`tim-spaces.jira`), and Jira statuses (`tim-spaces.jiraIssues`; `tim-spaces.jiraView`
-  is what tim-spaces publishes for tim-tabs' Jira button).
+  is what tim-spaces publishes for tim-tabs' Jira button), and Personalize preferences (`tim.prefs`: add a row to
+  `PREFS` in tim-chrome, read it anywhere as `shared("tim.prefs")?.<key> ?? <default>`).
 - **Overlays**: `openOverlay({ mod, kind:"popup", width, height, props })` opens a mod instance;
   `props().overlay` is the id for `closeOverlay`. Menus/popups here are self-overlays (a mod opens
   itself with different `props`, and `render` branches on them).

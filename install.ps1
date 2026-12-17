@@ -18,7 +18,8 @@ $targets = @(
   "keys.json",
   "layouts\Tim-Herdr.json",
   "mods\tim-spaces",
-  "mods\tim-tabs"
+  "mods\tim-tabs",
+  "mods\tim-chrome"
 )
 
 # Back up any existing target before overwriting.

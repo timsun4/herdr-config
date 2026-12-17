@@ -5,7 +5,7 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, ScrollHandle, InputState, Input } from "gpui-base";
-import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout } from "herdr";
+import { spaces, machines, panes, agents, run, openOverlay, closeOverlay, props, exec, hc, theme, shared, setShared, watchFolder, window, layout, nextCommand } from "herdr";
 
 // Drops the status glyph/spinner an agent puts before its title ("✦  Working").
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}\p{Ps}\p{Pi}]+/u, "").replace(/^\[ [!.] \] /, "").trim();
@@ -61,12 +61,12 @@ const GREY = "#8a8f98";
 const JIRA = {
   "to do": ["To Do", GREY], blocked: ["Blocked", "#e5484d"], "in progress": ["In Prog", "#5b8def"],
   "ready for qa": ["QA", "#8b7cf6"], "ready for po": ["PO", "#e3814f"], "ready for prod": ["Prod", "#22a99a"],
-  deployed: ["Deployed", "#3fae6a"],
+  deployed: ["Deployed", "#3fae6a"], done: ["Done", "#3fae6a"],
 };
 const jiraLook =(status) => JIRA[(status ?? "").toLowerCase()] ?? [status, GREY];
 // An issue key (STRNT-1676) in a link, a space name or a branch (feat/strnt-1676-fix).
 const keyIn = (s) => (s ?? "").toUpperCase().match(/(?:^|[^A-Z0-9])([A-Z][A-Z0-9]+-\d+)/)?.[1] ?? null;
-const JIRA_EVERY = 180000;
+const pref = (key, def) => shared("tim.prefs")?.[key] ?? def; // set in tim-chrome's Personalize
 // One bulk search through the Atlassian Claude plugin, which keeps the token in Credential Manager.
 // Keys are matched by keyIn's pattern, so they are safe inside the JQL string.
 const jiraCommand = (keys) => `[Console]::OutputEncoding = [Text.Encoding]::UTF8; $env:PYTHONIOENCODING = 'utf-8'
@@ -100,6 +100,8 @@ export default class Spaces extends View {
       return;
     }
     if (props()?.assign != null || props()?.taskMenu != null || props()?.agentMenu != null || props()?.closeAll != null || props()?.ungroupedMenu != null || props()?.spaceMenu != null) return; // bare overlay instances
+    // Ctrl+Shift+N in this layout comes here so it honors Personalize's new-space folder.
+    cx.spawn(async (cx) => { for (;;) { if ((await nextCommand()) === "newSpace") this.openNewSpace(); } });
     this.git = {}; // where() -> { name, branch, ahead, behind, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
@@ -133,7 +135,8 @@ export default class Spaces extends View {
     this.jiraIssues = shared("tim-spaces.jiraIssues") ?? {}; // KEY -> { status, summary, assignee, updated, url, was }
     this.jiraWanted = new Set(); // keys the spaces point at now (set in render)
     this.jiraAsked = new Set();  // keys already searched for
-    cx.timer.every(JIRA_EVERY, (cx) => { if (window().active) this.fetchJira(cx); });
+    // Ticks each minute; fetches once the Personalize interval has passed.
+    cx.timer.every(60000, (cx) => { if (window().active && Date.now() - (this.jiraAt ?? 0) >= pref("jiraMinutes", 3) * 60000 - 5000) this.fetchJira(cx); });
     // Refresh only when the refs could have changed (see `due`).
     cx.timer.every(250, (cx) => this.checkNew(cx));
   }
@@ -154,6 +157,7 @@ export default class Spaces extends View {
     const keys = [...this.jiraWanted];
     if (this.jiraBusy || !keys.length) return;
     this.jiraBusy = true;
+    this.jiraAt = Date.now();
     keys.forEach((k) => this.jiraAsked.add(k));
     cx.spawn(async (cx) => {
       try {
@@ -192,7 +196,7 @@ export default class Spaces extends View {
       if (!key && !link) continue;
       const i = key ? this.jiraIssues[key] ?? null : null;
       const url = /^https?:\/\//i.test(link ?? "") ? link : i?.url ?? (site && key ? `${site}/browse/${key}` : null);
-      view[s.id] = { key, link, url, ...(i ?? {}), color: i ? jiraLook(i.status)[1] : null };
+      view[s.id] = { key, link, url, ...(i ?? {}), ...(i ? { short: jiraLook(i.status)[0], color: jiraLook(i.status)[1] } : {}) };
     }
     this.taskJira = {};
     for (const task of this.tasks()) {
@@ -219,15 +223,15 @@ export default class Spaces extends View {
   }
 
   jiraPill(id, v, t) {
-    if (!v?.status) return null;
+    if (!v?.status || !pref("jiraPills", true)) return null;
     const [short, color] = jiraLook(v.status);
     const tip = [`${v.key} · ${v.status}${v.was ? ` (was ${v.was})` : ""}`, v.summary,
       `${v.assignee ?? "Unassigned"} · updated ${v.updated}`, this.jiraError ? `Not refreshed: ${this.jiraError}` : null].filter(Boolean).join("\n");
     return div().id(`jira-${id}`).flex_none().px(6).h(16).rounded(8).flex().items_center()
       .text_size(10).font_bold().cursor_pointer()
-      // A card that moved since you last opened its space is filled in until you do.
-      .when(Boolean(v.was), (el) => el.bg(color).text_color("#ffffff"))
-      .when(!v.was, (el) => el.bg(color + "26").text_color(color))
+      .bg(color + "26").text_color(color)
+      // A card that moved since you last opened its space gets a ring until you do.
+      .when(Boolean(v.was), (el) => el.border_1().border_color(color))
       .when(Boolean(this.jiraError), (el) => el.opacity(0.55))
       .tooltip(tip)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -851,10 +855,12 @@ export default class Spaces extends View {
       .when(Boolean(current), (el) => el.child(item("Remove from task", "x", () => this.assignSpaceToTask(spaceId, null))));
   }
 
-  // New space: Herdr's own prompt; a task's "New space" then puts the space that appears into that task.
+  // New space: Herdr's own prompt, starting in Personalize's folder when one is set; a task's "New space" then puts the space that appears into that task.
   openNewSpace({ machine, task } = {}) {
     const before = spaces().map((s) => s.id);
-    run("space.new", machine != null ? { machine } : {});
+    const folder = String(pref("newSpaceFolder", "")).trim();
+    // The folder is a path on this computer, so spaces on other machines keep herdr's default.
+    run("space.new", { ...(machine != null ? { machine } : {}), ...(folder && !machine ? { folder } : {}) });
     if (task) setShared("tim-spaces.newInTask", { task, before, at: Date.now() });
   }
 

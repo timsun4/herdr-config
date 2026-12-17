@@ -205,25 +205,28 @@ export default class Tabs extends View {
           else { run("layout.select", { stack: "panel-body", child: id }); run("layout.show", { id: "panel" }); }
         }).child(svg(icon).size(14)).child(label);
     };
-    const actionBtn = (id, icon, text, enabled, tip, onClick, onRight, dot) => h_flex().id(id).h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12)
+    const actionBtn = (id, icon, text, enabled, tip, onClick, onRight, pill) => h_flex().id(id).h(26).px(8).gap(5).flex_none().items_center().rounded(6).text_size(12)
       .bg(t.chrome).text_color(enabled ? t.muted : t.dim).tooltip(tip)
       .when(enabled, (el) => el.hover((s) => s.bg(t.hover).text_color(t.foreground)).on_mouse_down("left", stop).on_click(onClick)
         .when(Boolean(onRight), (e2) => e2.on_mouse_down("right", onRight)))
       .child(svg(icon).size(14))
-      .when(Boolean(dot), (el) => el.child(div().size(7).flex_none().rounded(4).bg(dot)))
-      .child(text);
+      .child(text)
+      .when(Boolean(pill), (el) => el.child(pill));
     const folderBtn = actionBtn("open-folder", "mods/workspace-chrome/folder.svg", "Folder", !space?.machine,
       space?.machine ? "This folder is on another machine" : "Open this folder in File Explorer",
       () => this.openFolder(space));
     const ghBtn = actionBtn("open-github", "mods/workspace-chrome/git-branch.svg", "GitHub", true,
       "Open the repository on GitHub", (_e, cx) => this.openGithub(space, cx));
     const jira = space ? shared("tim-spaces.jiraView")?.spaces?.[space.id] : null;
-    const jiraText = jira?.key ? (jira.status ? `${jira.key} · ${jira.status}` : jira.key) : "Jira";
+    const jiraText = jira?.key ?? "Jira";
+    // Same look as tim-spaces' sidebar pill for the same status.
+    const jiraPill = jira?.color && (shared("tim.prefs")?.jiraPills ?? true) ? div().flex_none().px(6).h(16).rounded(8).flex().items_center().text_size(10).font_bold()
+      .bg(jira.color + "26").text_color(jira.color).when(Boolean(jira.was), (el) => el.border_1().border_color(jira.color)).child(jira.short ?? jira.status) : null;
     const jiraBtn = actionBtn("open-jira", "mods/workspace-chrome/file-text.svg", jiraText, true,
       jira?.url ? `Open ${jira.key ?? jira.url}${jira.summary ? `: ${jira.summary}` : ""} (right-click to change)` : "Set this space's Jira card",
       (_e, cx) => { if (jira?.url) cx.open_url(jira.url); else this.openJiraPrompt(space.id, jira?.link ?? "", true); },
       (_e, cx) => { cx.stop_propagation(); this.openJiraPrompt(space.id, jira?.link ?? "", false); },
-      jira?.color ?? null);
+      jiraPill);
     return h_flex().size_full().min_w(0).px(10).pl(lightsPadding).gap(3).items_center().bg(t.chrome).border_b(1).border_color(t.border)
       .on_mouse_up("left", () => { this.pressed = null; })
       .on_scroll_wheel(e => this.wheel(e))

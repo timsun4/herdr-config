@@ -218,5 +218,8 @@
     "ctrl-alt-shift-x": "t3-files.close",
     "cmd-shift-w": "t3-files.close:menu",
     "ctrl-alt-x": "t3-files.close:menu"
+  },
+  "layout:Tim-Herdr": {
+    "ctrl-shift-n": "tim-spaces.newSpace"
   }
 }
