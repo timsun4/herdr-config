@@ -5,6 +5,7 @@ import { theme, run, props, window, shared, setShared, updates, layout, openOver
 // Personalize: the recipe's own preferences, kept in shared("tim.prefs") so any mod can read them as
 // `shared("tim.prefs")?.<key> ?? <default>`. Add a row here and read its key where it's used.
 const PREFS = [
+  { key: "taskAgentCount", label: "Task agent count", hint: "The number of agents in a task's spaces, on its header", type: "toggle", def: true },
   { key: "jiraPills", label: "Jira status pills", hint: "On task headers and the top bar's Jira button", type: "toggle", def: true },
   { key: "newSpaceFolder", label: "New space folder", hint: "Where a new space's terminal starts. Empty: herdr's default (the last terminal's folder)", type: "text", def: "", placeholder: "C:\\Git" },
   { key: "jiraMinutes", label: "Jira refresh (minutes)", hint: "How often card statuses are fetched while herdr is in front", type: "number", def: 3, min: 1, max: 60 },

@@ -924,6 +924,7 @@ export default class Spaces extends View {
   // A task's header: name pill, space count, fold chevron; drag to reorder, drop a space to add it.
   taskHeader(task, t) {
     const folded = this.foldedSpaces.has(task.id);
+    const agentCount = task.spaces.reduce((n, id) => n + (this.agentsBySpace?.get(id)?.length ?? 0), 0);
     const pill = h_flex().flex_initial().min_w(0).max_w(190).px(7).h(18).rounded(9).bg(t.solid).items_center()
       .text_size(10.5).font_bold().text_color(t.solid_foreground).child(div().min_w(0).truncate().child(task.name));
     const dropHere = this.pressed !== null && this.spaceDropTask === task.id;
@@ -959,9 +960,9 @@ export default class Spaces extends View {
       .child(pill)
       .child(div().flex_1())
       .when(Boolean(this.taskJira?.[task.id]?.status), (el) => el.child(this.jiraPill(task.id, this.taskJira[task.id], t)))
-      .child(h_flex().flex_none().min_w(20).px(6).h(18).rounded(9).bg(t.raised).items_center().justify_center()
-        .text_size(10.5).font_medium().text_color(t.dim).tooltip(`${task.spaces.length} space${task.spaces.length === 1 ? "" : "s"}`)
-        .child(String(task.spaces.length)))
+      .when(pref("taskAgentCount", true), (el) => el.child(h_flex().flex_none().min_w(20).px(6).h(18).rounded(9).bg(t.raised).items_center().justify_center()
+        .text_size(10.5).font_medium().text_color(t.dim).tooltip(`${agentCount} agent${agentCount === 1 ? "" : "s"}`)
+        .child(String(agentCount))))
       .child(chevron);
   }
 
